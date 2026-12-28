@@ -191,13 +191,36 @@ def api_archivo(repo, path, token):
     }
 
 def leer_archivo(repo, path, token):
+    """Obtiene SHA y bytes reales, incluso si GitHub omite content (>1 MB)."""
     url, headers = api_archivo(repo, path, token)
-    respuesta = requests.get(url, headers=headers, timeout=30)
+    respuesta = requests.get(url, headers=headers, timeout=45)
     if respuesta.status_code == 404:
         return None, None
     respuesta.raise_for_status()
     info = respuesta.json()
-    return base64.b64decode(info["content"]), info["sha"]
+    if not isinstance(info, dict) or info.get("type") != "file" or not info.get("sha"):
+        raise RuntimeError(f"Respuesta inesperada de GitHub para {path}")
+    sha = info["sha"]
+    contenido = None
+    if info.get("encoding") == "base64" and info.get("content"):
+        contenido = base64.b64decode(info["content"])
+    else:
+        # Endpoint raw autenticado: soporta archivos grandes y repos privados.
+        raw_headers = dict(headers)
+        raw_headers["Accept"] = "application/vnd.github.raw+json"
+        raw = requests.get(url, headers=raw_headers, timeout=90)
+        raw.raise_for_status()
+        contenido = raw.content
+        if contenido.lstrip().startswith(b"{"):
+            try:
+                parsed = raw.json()
+                if isinstance(parsed, dict) and ("content" in parsed or "message" in parsed):
+                    raise RuntimeError("GitHub no devolvió el contenido raw del archivo")
+            except ValueError:
+                pass
+    if not contenido or not contenido.strip():
+        raise RuntimeError(f"GitHub devolvió contenido vacío para {path}. No se guardó nada.")
+    return contenido, sha
 
 def escribir_archivo(repo, path, token, contenido, mensaje, sha=None):
     url, headers = api_archivo(repo, path, token)
@@ -317,13 +340,13 @@ def pestaña_correcciones():
                 if original is None:
                     raise RuntimeError("No existe el archivo consolidado en GitHub.")
                 # Evitar sobrescribir cambios realizados por otra sesión.
-                if pd.read_csv(io.BytesIO(original)).fillna("").astype(str).to_csv(index=False) != df_historico.fillna("").astype(str).to_csv(index=False):
+                if not pd.read_csv(io.BytesIO(original)).equals(df_historico):
                     raise RuntimeError("La base cambió desde que abriste la página. Actualizá la aplicación y volvé a revisar.")
                 _, sha_reglas = leer_archivo(gh_repo, RUTA_REGLAS, gh_token)
                 respaldo = "respaldos/consolidado_" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S_%f") + ".csv"
                 escribir_archivo(gh_repo, respaldo, gh_token, original, "Respaldo previo a corrección histórica")
-                escribir_archivo(gh_repo, gh_path, gh_token, corregido.to_csv(index=False).encode("utf-8"), "Corrección histórica de identificadores", sha_actual)
                 escribir_archivo(gh_repo, RUTA_REGLAS, gh_token, json.dumps(reglas_nuevas, ensure_ascii=False, indent=2).encode("utf-8"), "Actualizar nombres oficiales", sha_reglas)
+                escribir_archivo(gh_repo, gh_path, gh_token, corregido.to_csv(index=False).encode("utf-8"), "Corrección histórica de identificadores", sha_actual)
                 st.cache_data.clear()
             st.success("✅ Histórico corregido y reglas guardadas. Respaldo: " + respaldo)
             st.rerun()
